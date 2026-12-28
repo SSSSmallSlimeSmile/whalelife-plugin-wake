@@ -1,0 +1,7 @@
+# 运行时产物与配置
+data/
+*.bak-*
+*.bak_*
+*.before-*
+
+commit-msg*.txt
