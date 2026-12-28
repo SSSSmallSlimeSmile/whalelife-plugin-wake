@@ -228,9 +228,16 @@ export async function apply(ctx: Context) {
       }
     }
     const id = await ctx.sessions.create(`自我唤醒·${p.name}`);
-    const next = { ...p, session_id: id };
-    await saveProfile(next);
-    ctx.logger.info(`自我唤醒[${p.id}]：新建专用会话 ${id}`);
+    // 建会话可能慢（首次创建）：回来先重读最新分页，只合入新 session_id。
+    // 别把创建前那份整份写回去——这期间用户关掉分页 / 改权限 / 换提示词会丢。
+    await reload();
+    const latest = findProfile(p.id);
+    if (!latest) {
+      ctx.logger.warn(`自我唤醒[${p.id}]：新建会话 ${id}，但分页已经不在了，不写回`);
+    } else {
+      await saveProfile({ ...latest, session_id: id });
+      ctx.logger.info(`自我唤醒[${p.id}]：新建专用会话 ${id}`);
+    }
     return id;
   };
 
