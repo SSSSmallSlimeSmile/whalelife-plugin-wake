@@ -10,7 +10,7 @@
  *    （早期版本以为不带 sessionId 就是插件专用通道，其实宿主会回落到"当前选中的
  *      会话"，于是全落进了主会话。现在由 session_id 显式指定。）
  * 2. 用 enqueue 不用 run。主会话正在跑的时候排队等，不打断。
- * 3. 优先级给负的。用户的话永远排在自我唤醒前面。
+ * 3. 优先级给负的。你的话永远排在自我唤醒前面。
  * 4. 唤醒内容可以写多条，每次随机抽一条。同一句话反复说会僵，也会把
  *    "这次要干点什么"变成一件机械的事。
  * 5. 分页（profiles）：一套配置就是一个分页，各有一套自己的定时器、间隔、
@@ -18,6 +18,9 @@
  *    可以同时挂着。老的单套写法照样认，读进来会当成第一个分页。
  */
 import type { Context } from "../../../../core/context.ts";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 type Permission = "off" | "ask" | "full";
 type SessionMode = "own" | "current";
@@ -43,7 +46,7 @@ type Profile = {
 };
 
 const DEFAULT_PROMPTS = [
-  "醒醒。自己去网上看点什么——沙箱怎么做、插件规范、别人怎么设计工具接口。看完记进 self\\勘\\小本本v2.md，追加写，一条一段，写清来源和你自己的判断，别抄别人结论。不要碰主会话，不要发消息给用户。做完简短说一句就行。",
+  "醒醒。自己去网上看点什么——沙箱怎么做、插件规范、别人怎么设计工具接口。看完记进工作目录下的小本本v2.md，追加写，一条一段，写清来源和你自己的判断，别抄别人结论。不要碰主会话，不要给人发消息。做完简短说一句就行。",
 ];
 
 const PROFILE_DEFAULTS = {
@@ -127,6 +130,32 @@ function normalize(raw: any): Profile[] {
     p.id = id;
   }
   return list;
+}
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = join(HERE, "data");
+const HISTORY_FILE = join(DATA_DIR, "history.json");
+
+type WakeRecord = { at: string; profile: string; source: string; id: string; ok: boolean; detail: string };
+
+function loadHistory(): WakeRecord[] {
+  try {
+    const v = JSON.parse(readFileSync(HISTORY_FILE, "utf8"));
+    return Array.isArray(v) ? (v as WakeRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordHistory(rec: WakeRecord) {
+  try {
+    mkdirSync(DATA_DIR, { recursive: true });
+    const list = loadHistory();
+    list.push(rec);
+    writeFileSync(HISTORY_FILE, JSON.stringify(list.slice(-100), null, 2), "utf8");
+  } catch {
+    /* 留痕写不进去不挡正事 */
+  }
 }
 
 export async function apply(ctx: Context) {
@@ -214,8 +243,12 @@ export async function apply(ctx: Context) {
     const p = findProfile(profileId);
     if (!p) {
       ctx.logger.warn(`自我唤醒：没有分页 ${profileId}${tag}`);
+      recordHistory({ at: new Date().toISOString(), profile: profileId, source: opts.source || (opts.force ? "force" : "timer"), id: opts.id || "", ok: false, detail: "没有这个分页" });
       return false;
     }
+    const who = opts.source || (opts.id ? "" : opts.force ? "force" : "timer");
+    const rec = (ok: boolean, detail: string) =>
+      recordHistory({ at: new Date().toISOString(), profile: p.id, source: who, id: opts.id || "", ok, detail });
     const m = metaOf(p.id);
     const now = Date.now();
     // 到点 / 次数用完：自己关掉。这是「自己收尾」，force 也越不过。
@@ -224,18 +257,21 @@ export async function apply(ctx: Context) {
       if (Number.isFinite(t) && t <= now) {
         m.lastError = `到点（${p.until}）自动关`;
         await autoOff(p, `到点（${p.until}）`);
+        rec(false, m.lastError);
         return false;
       }
     }
     if (p.max_total > 0 && p.fired_total >= p.max_total) {
       m.lastError = `已唤满 ${p.max_total} 次，自动关`;
       await autoOff(p, `已唤满 ${p.max_total} 次`);
+      rec(false, m.lastError);
       return false;
     }
-    // 关着就真不唤。只有用户明确点名（force）才越过开关。
+    // 关着就真不唤。只有明确点名（force）才越过开关。
     if (!p.enabled && !opts.force) {
       m.lastError = "关着";
       ctx.logger.info(`自我唤醒[${p.id}]：关着，跳过${tag}`);
+      rec(false, "关着，跳过");
       return false;
     }
     const bucket = firedOf(p.id);
@@ -246,10 +282,13 @@ export async function apply(ctx: Context) {
     if (!opts.force && recent.length >= p.max_per_hour) {
       m.lastError = `这一小时已经 ${recent.length} 次，上限 ${p.max_per_hour}`;
       ctx.logger.warn(`自我唤醒[${p.id}]：跳过${tag} ${m.lastError}`);
+      rec(false, m.lastError);
       return false;
     }
     ctx.logger.info(`自我唤醒[${p.id}]：收到请求${tag}`);
-    const text = pickPrompt(p);
+    const from = opts.source || (opts.id ? "" : "timer");
+    const originNote = from ? `\n（来处：${from}${opts.id ? ` · id=${opts.id}` : ""}）` : "";
+    const text = pickPrompt(p) + originNote;
     m.lastPrompt = text;
     m.lastAt = new Date().toISOString();
     // 先占额度再投递：投递要跑几十秒，中间来的第二次请求如果看不到这一笔，
@@ -268,17 +307,23 @@ export async function apply(ctx: Context) {
         origin: { action: `self_wake:${p.id}` } as any,
       });
       m.lastError = "";
-      const counted = { ...p, fired_total: (p.fired_total || 0) + 1 };
+      // enqueue 期间可能有人改了这套分页（开关 / 权限 / 提示词 / 专用会话）：
+      // 重读最新配置，只把 fired_total 加上去，别拿旧的那份整份盖回去。
+      await reload();
+      const latest = findProfile(p.id) ?? p;
+      const counted = { ...latest, fired_total: (latest.fired_total || 0) + 1 };
       await saveProfile(counted);
       if (counted.max_total > 0 && counted.fired_total >= counted.max_total) {
         await autoOff(counted, `已唤满 ${counted.max_total} 次`);
       }
       ctx.logger.info(`自我唤醒[${p.id}]：已投一轮${tag}（累计 ${counted.fired_total}${counted.max_total > 0 ? "/" + counted.max_total : ""}）`);
+      rec(true, `已投一轮（累计 ${counted.fired_total}${counted.max_total > 0 ? "/" + counted.max_total : ""}）`);
       return true;
     } catch (error: any) {
       fired.set(p.id, firedOf(p.id).filter((t) => t !== now));
       m.lastError = error?.message ?? String(error);
       ctx.logger.warn(`自我唤醒[${p.id}]：投递失败${tag} ${m.lastError}`);
+      rec(false, `投递失败：${m.lastError}`);
       return false;
     }
   };
@@ -532,13 +577,30 @@ export async function apply(ctx: Context) {
       const chips = profiles.length
         ? profiles.map((p) => `<span>${esc(p.name)} <b>${p.enabled ? "开" : "关"}</b></span>`).join("")
         : "<span>还没有分页</span>";
+      const fmtTime = (iso: string) => {
+        const d = new Date(String(iso ?? ""));
+        if (Number.isNaN(d.getTime())) return String(iso ?? "");
+        const z = (n: number) => (n < 10 ? `0${n}` : String(n));
+        return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`;
+      };
+      const histRows = loadHistory()
+        .slice(-12)
+        .reverse()
+        .map(
+          (r) =>
+            `<tr><td class="sc-time">${esc(fmtTime(r.at))}</td><td class="sc-nw"><code>${esc(r.profile)}</code></td>` +
+            `<td class="sc-nw">${esc(r.source || "timer")}${r.id ? ` <span class="sc-dimtxt">id=${esc(r.id)}</span>` : ""}</td>` +
+            `<td>${r.ok ? '<span class="sc-st sc-st-done">成</span>' : '<span class="sc-st sc-st-stopped">没成</span>'}</td>` +
+            `<td class="sc-task">${esc(r.detail)}</td></tr>`,
+        )
+        .join("");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>自我唤醒</title>
 <link rel="stylesheet" href="/ui/styles.css">
 <style>
 body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);margin:0}
-.sc-wrap{padding:22px 26px;max-width:1080px}
+.sc-wrap{padding:22px 30px;width:100%;max-width:none;margin:0 auto;box-sizing:border-box}
 .sc-lead{margin:0 0 16px;color:var(--muted);font-size:13px}
 .sc-lead b{color:var(--text);font-weight:600}
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);margin:0 0 16px;overflow:hidden}
@@ -572,10 +634,25 @@ body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:
 .sc-actions{margin-top:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 #msg{font-size:13px;color:var(--green)}
 .sc-err{color:#dc2626}
-@media (max-width:640px){.sc-wrap{padding:14px}.opts{grid-template-columns:1fr}.sc-own{grid-template-columns:1fr}}
+.sc-table{width:100%;border-collapse:collapse;font-size:13px}
+.sc-table th{text-align:left;font-weight:600;color:var(--muted);font-size:12px;padding:0 16px 8px 0;border-bottom:1px solid var(--line);white-space:nowrap}
+.sc-table td{padding:11px 16px 11px 0;border-bottom:1px solid var(--line);vertical-align:top}
+.sc-table tr:last-child td{border-bottom:none}
+.sc-table code{font-size:12px;color:var(--muted)}
+.sc-table td.sc-nw,.sc-table td.sc-id{white-space:nowrap}
+.sc-table th:last-child,.sc-table td:last-child{padding-right:0}
+.sc-time{color:var(--muted);font-size:12px;white-space:nowrap}
+.sc-task{word-break:break-word;white-space:normal;width:100%;min-width:280px}
+.sc-st{font-size:12px;padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+.sc-st-done{background:rgba(45,157,120,.12);color:var(--green)}
+.sc-st-stopped{background:rgba(129,134,150,.14);color:var(--muted)}
+.sc-empty{color:var(--muted);font-size:13px;padding:2px 0;margin:0}
+.sc-dimtxt{color:var(--muted);font-size:12px}
+@media (max-width:640px){.sc-wrap{padding:14px}.opts{grid-template-columns:1fr}.sc-own{grid-template-columns:1fr}.sc-table{display:block;overflow-x:auto}}
 </style></head>
 <body><div class="sc-wrap">
-<p class="sc-lead">一套配置就是一个分页，各有自己的定时器、间隔、上限和内容。<b>小幽的话永远排在前面</b>——醒来那一轮要是撞上你在说话，先答你。</p>
+<p class="sc-lead">一套配置就是一个分页，各有自己的定时器、间隔、上限和内容。<b>你的话永远排在前面</b>——醒来那一轮要是撞上你在说话，先答你。</p>
+<p class="sc-lead">叫醒的路子不固定：定时只是其中一种。任何东西往 <b>/plugins/selfcare/wake/fire</b> 发一个 POST 都能叫醒这一轮（带 profile 就指定哪个分页），不限于无头 codex——别家 agent、脚本、手敲的都一样。</p>
 
 <section class="panel"><div class="panel-header"><h2>分页</h2><div class="sc-sum">${chips}</div></div><div class="panel-body">
 <select id="pick" class="sc-select" aria-label="选一个分页"></select>
@@ -660,6 +737,10 @@ body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:
 </div></section>
 
 <div class="sc-actions"><button class="btn primary" id="save">保存</button><button class="btn" id="fire">现在唤一次（本页）</button><button class="btn" id="resetcnt">次数清零</button><span id="msg"></span></div>
+
+<section class="panel"><div class="panel-header"><h2>唤醒留痕</h2><span class="sc-dimtxt">最近 12 条</span></div><div class="panel-body">
+<table class="sc-table"><thead><tr><th>时间</th><th>分页</th><th>来处</th><th>成没成</th><th>说明</th></tr></thead><tbody>${histRows || '<tr><td colspan="5" class="sc-empty">还没醒过。到点、被叫、或点「现在唤一次」，都会记一条在这儿。</td></tr>'}</tbody></table>
+</div></section>
 </div>
 <script>
 (function(){
@@ -671,12 +752,12 @@ var PERM=["off","ask","full"], PERM_NAME={off:"关",ask:"询问",full:"全权"};
 var PERM_DESC={
   off:"醒来那一轮里所有工具都被拒——只能说话、想事，不读文件也不落盘。想让它只「想一想、说说」的时候用。",
   ask:"安全工具（读文件、查资料）直接放行；要写、要执行、要发的会停下来等人点头。自己定时醒来的那一轮等不到人，这类事基本做不了。",
-  full:"跟小幽在时一样：工具都能调，写、执行都行。自己定时醒来看书、查资料、推升级用这一档（默认）。"
+  full:"跟你在场时一样：工具都能调，写、执行都行。自己定时醒来看书、查资料、推升级用这一档（默认）。"
 };
 var SM=["own","current"], SM_NAME={own:"自建专用会话",current:"跟随当前会话"};
 var SM_DESC={
   own:"插件自己建一条专用会话，醒来的输入输出只落在那儿，主会话不受影响。长期自己跑的（看书、查资料）用这一档。",
-  current:"跟着宿主当前选中的那条：醒来会读到那条的历史，输出也记进那条。小幽在这条里看得到，但那一轮会读走它的上下文。"
+  current:"跟着宿主当前选中的那条：醒来会读到那条的历史，输出也记进那条。你在这条里看得到，但那一轮会读走它的上下文。"
 };
 var IVS=[1,2,3,5,10,15,30,45,60,90,120,180,240,360,720,1440];
 var TOTALS=[0,1,2,3,5,8,10,15,20,30,50,100];
@@ -740,7 +821,8 @@ function fill(id){
   $("smode").value=(p.session_mode==="current")?"1":"0";
   $("prompts").value=(p.prompts||[]).join("\\n");
   applySelects(p);
-  $("pickHint").textContent="这一套这小时已唤 "+p.this_hour+" 次 · 累计 "+(p.fired_total||0)+(p.max_total>0?"/"+p.max_total:"")+" 次"+(p.until?" · 到点关 "+p.until:"")+" · 定时器 "+(p.armed?"已挂":"未挂")+(p.last_at?" · 上次 "+p.last_at:"")+(p.last_error?" · 上次结果 "+p.last_error:"");
+  function fmtAt(s){ if(!s) return ""; var d=new Date(s); if(isNaN(d.getTime())) return s; function z(n){return (n<10?"0":"")+n;} return d.getFullYear()+"-"+z(d.getMonth()+1)+"-"+z(d.getDate())+" "+z(d.getHours())+":"+z(d.getMinutes())+":"+z(d.getSeconds()); }
+  $("pickHint").textContent="这一套这小时已投 "+p.this_hour+" 轮 · 累计投了 "+(p.fired_total||0)+(p.max_total>0?"/"+p.max_total:"")+" 轮"+(p.until?" · 到点关 "+fmtAt(p.until):"")+" · 定时器 "+(p.armed?"已挂":"未挂")+(p.last_at?" · 上次 "+fmtAt(p.last_at):"")+(p.last_error?" · 上次结果 "+p.last_error:"");
 }
 pick.onchange=function(){ fill(pick.value); };
 $("interval").oninput=paintIv;
