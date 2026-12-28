@@ -310,7 +310,12 @@ export async function apply(ctx: Context) {
       // enqueue 期间可能有人改了这套分页（开关 / 权限 / 提示词 / 专用会话）：
       // 重读最新配置，只把 fired_total 加上去，别拿旧的那份整份盖回去。
       await reload();
-      const latest = findProfile(p.id) ?? p;
+      const latest = findProfile(p.id);
+      if (!latest) {
+        ctx.logger.warn(`自我唤醒[${p.id}]：投完了发现分页已经不在了，不记 fired_total`);
+        rec(true, "已投一轮（分页已删，没记累计）");
+        return true;
+      }
       const counted = { ...latest, fired_total: (latest.fired_total || 0) + 1 };
       await saveProfile(counted);
       if (counted.max_total > 0 && counted.fired_total >= counted.max_total) {
@@ -335,7 +340,13 @@ export async function apply(ctx: Context) {
     for (const p of profiles) {
       if (!p.enabled) continue;
       const ms = Math.max(1, p.interval_minutes) * 60_000;
-      timers.set(p.id, setInterval(() => void tick(p.id), ms));
+      timers.set(
+        p.id,
+        setInterval(
+          () => void tick(p.id).catch((error: any) => ctx.logger.warn(`自我唤醒[${p.id}]：定时那轮出错 ${error?.message ?? String(error)}`)),
+          ms,
+        ),
+      );
       ctx.logger.info(`自我唤醒[${p.id}]：每 ${p.interval_minutes} 分钟一次`);
     }
   };
