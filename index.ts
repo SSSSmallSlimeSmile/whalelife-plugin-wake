@@ -194,18 +194,35 @@ export async function apply(ctx: Context) {
   const findProfile = (id: string) => profiles.find((p) => p.id === id);
   const firstProfile = () => profiles[0];
 
-  /** 把某一套写回文件。会话 id 自动建出来时要用。 */
-  const saveProfile = async (next: Profile) => {
-    const idx = profiles.findIndex((p) => p.id === next.id);
-    if (idx >= 0) profiles[idx] = next;
-    else profiles.push(next);
-    await ctx.config.save("config.json", { profiles });
+  // 所有改配置的写入都排进这一条队（#190）。enqueue 慢、页面保存快，两边同时写
+  // 就会拿旧快照把对方刚改的盖掉。轮到谁，谁先重读磁盘上的最新一份，只改自己
+  // 那几项，再写回。
+  let writeChain: Promise<unknown> = Promise.resolve();
+  const mutate = (fn: (list: Profile[]) => boolean | void): Promise<boolean> => {
+    const task = async () => {
+      let list: Profile[];
+      try {
+        list = normalize(await ctx.config.read<any>("config.json"));
+      } catch {
+        list = normalize(null);
+      }
+      if (fn(list) === false) return false;
+      await ctx.config.save("config.json", { profiles: list });
+      profiles = list;
+      return true;
+    };
+    const run = writeChain.then(task, task);
+    writeChain = run.then(() => undefined, () => undefined);
+    return run;
   };
 
   /** 到点 / 唤满：自己关掉并重挂定时器。 */
   const autoOff = async (pp: Profile, reason: string) => {
-    const next = { ...pp, enabled: false };
-    await saveProfile(next);
+    await mutate((list) => {
+      const q = list.find((r) => r.id === pp.id);
+      if (!q) return false;
+      q.enabled = false;
+    });
     ctx.logger.info(`自我唤醒[${pp.id}]：${reason}，自动关了`);
     await arm();
   };
@@ -230,12 +247,15 @@ export async function apply(ctx: Context) {
     const id = await ctx.sessions.create(`自我唤醒·${p.name}`);
     // 建会话可能慢（首次创建）：回来先重读最新分页，只合入新 session_id。
     // 别把创建前那份整份写回去——这期间用户关掉分页 / 改权限 / 换提示词会丢。
-    await reload();
-    const latest = findProfile(p.id);
-    if (!latest) {
+    // 建会话可能慢：排进写入队列，只把新 session_id 合进磁盘上的最新那份，别的字段不动。
+    const merged = await mutate((list) => {
+      const q = list.find((r) => r.id === p.id);
+      if (!q) return false;
+      q.session_id = id;
+    });
+    if (!merged) {
       ctx.logger.warn(`自我唤醒[${p.id}]：新建会话 ${id}，但分页已经不在了，不写回`);
     } else {
-      await saveProfile({ ...latest, session_id: id });
       ctx.logger.info(`自我唤醒[${p.id}]：新建专用会话 ${id}`);
     }
     return id;
@@ -315,21 +335,28 @@ export async function apply(ctx: Context) {
       });
       m.lastError = "";
       // enqueue 期间可能有人改了这套分页（开关 / 权限 / 提示词 / 专用会话）：
-      // 重读最新配置，只把 fired_total 加上去，别拿旧的那份整份盖回去。
-      await reload();
-      const latest = findProfile(p.id);
-      if (!latest) {
+      // 走写入队列，重读磁盘上最新那份，只把 fired_total 加一（或唤满时关掉）。
+      let countedTotal = -1;
+      let countedMax = 0;
+      await mutate((list) => {
+        const q = list.find((r) => r.id === p.id);
+        if (!q) return false;
+        q.fired_total = (q.fired_total || 0) + 1;
+        countedTotal = q.fired_total;
+        countedMax = q.max_total;
+        if (q.max_total > 0 && q.fired_total >= q.max_total) q.enabled = false;
+      });
+      if (countedTotal < 0) {
         ctx.logger.warn(`自我唤醒[${p.id}]：投完了发现分页已经不在了，不记 fired_total`);
         rec(true, "已投一轮（分页已删，没记累计）");
         return true;
       }
-      const counted = { ...latest, fired_total: (latest.fired_total || 0) + 1 };
-      await saveProfile(counted);
-      if (counted.max_total > 0 && counted.fired_total >= counted.max_total) {
-        await autoOff(counted, `已唤满 ${counted.max_total} 次`);
+      await arm();
+      if (countedMax > 0 && countedTotal >= countedMax) {
+        ctx.logger.info(`自我唤醒[${p.id}]：已唤满 ${countedMax} 次，自动关了`);
       }
-      ctx.logger.info(`自我唤醒[${p.id}]：已投一轮${tag}（累计 ${counted.fired_total}${counted.max_total > 0 ? "/" + counted.max_total : ""}）`);
-      rec(true, `已投一轮（累计 ${counted.fired_total}${counted.max_total > 0 ? "/" + counted.max_total : ""}）`);
+      ctx.logger.info(`自我唤醒[${p.id}]：已投一轮${tag}（累计 ${countedTotal}${countedMax > 0 ? "/" + countedMax : ""}）`);
+      rec(true, `已投一轮（累计 ${countedTotal}${countedMax > 0 ? "/" + countedMax : ""}）`);
       return true;
     } catch (error: any) {
       fired.set(p.id, firedOf(p.id).filter((t) => t !== now));
@@ -461,9 +488,10 @@ export async function apply(ctx: Context) {
       if (!targets.length) return wanted ? `没有这个分页：${wanted}` : "还没配分页";
       const off = targets.filter((q) => q.enabled);
       if (off.length) {
-        const next = profiles.map((q) => (off.some((o) => o.id === q.id) ? { ...q, enabled: false } : q));
-        await ctx.config.save("config.json", { profiles: next });
-        profiles = next;
+        const offIds = off.map((o) => o.id);
+        await mutate((list) => {
+          for (const q of list) if (offIds.includes(q.id)) q.enabled = false;
+        });
         await arm();
         ctx.logger.info(`自我唤醒：自己关了 ${off.map((q) => q.id).join("、")}`);
       }
@@ -483,28 +511,39 @@ export async function apply(ctx: Context) {
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const raw = Buffer.concat(chunks).toString("utf8");
       const body = raw.trim() ? JSON.parse(raw) : {};
-      let next: Profile[];
-      if (Array.isArray(body?.profiles)) {
-        // 整份替换
-        next = normalize({ profiles: body.profiles });
-      } else {
-        // 改其中一套：{ profileId, patch }；老写法（顶层字段）算改第一套
-        const patch = body?.patch && typeof body.patch === "object" ? body.patch : body;
-        const targetId = String(body?.profileId ?? body?.id ?? "").trim();
-        const base = profiles.map((p) => ({ ...p }));
-        const idx = targetId ? base.findIndex((p) => p.id === targetId) : 0;
-        if (idx < 0) return reply(404, { ok: false, error: `没有这个分页：${targetId}` });
-        const merged = { ...base[idx] };
-        for (const key of LEGACY_KEYS) {
-          if (key in patch) (merged as any)[key] = (patch as any)[key];
+      // 合并放进写入队列里做：轮到这一笔时先重读磁盘上的最新配置再打补丁，
+      // 不拿此刻内存里的旧快照当底子（#190）。
+      let missing = "";
+      await mutate((list) => {
+        if (Array.isArray(body?.profiles)) {
+          // 整份替换
+          const next = normalize({ profiles: body.profiles });
+          list.length = 0;
+          list.push(...next);
+        } else {
+          // 改其中一套：{ profileId, patch }；老写法（顶层字段）算改第一套
+          const patch = body?.patch && typeof body.patch === "object" ? body.patch : body;
+          const targetId = String(body?.profileId ?? body?.id ?? "").trim();
+          const idx = targetId ? list.findIndex((p) => p.id === targetId) : 0;
+          if (idx < 0) {
+            missing = targetId;
+            return false;
+          }
+          const merged = { ...list[idx] };
+          for (const key of LEGACY_KEYS) {
+            if (key in patch) (merged as any)[key] = (patch as any)[key];
+          }
+          if ("name" in patch) merged.name = String(patch.name ?? "").trim() || merged.name;
+          list[idx] = merged;
         }
-        if ("name" in patch) merged.name = String(patch.name ?? "").trim() || merged.name;
-        base[idx] = merged;
-        next = normalize({ profiles: base });
-      }
-      await ctx.config.save("config.json", { profiles: next });
-      profiles = next;
+        // 合并完过一遍 normalize，跟以前一样把不合法的字段挡掉
+        const done = normalize({ profiles: list.map((p) => ({ ...p })) });
+        list.length = 0;
+        list.push(...done);
+      });
+      if (missing) return reply(404, { ok: false, error: `没有这个分页：${missing}` });
       await arm();
+      const next = profiles;
       return reply(200, {
         ok: true,
         armed: next.filter((p) => timers.has(p.id)).map((p) => p.id),
