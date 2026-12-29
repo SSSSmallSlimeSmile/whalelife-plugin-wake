@@ -657,7 +657,7 @@ export async function apply(ctx: Context) {
 <link rel="stylesheet" href="/ui/styles.css">
 <style>
 body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);margin:0}
-.sc-wrap{padding:22px 30px;width:100%;max-width:none;margin:0 auto;box-sizing:border-box}
+.sc-wrap{padding:22px clamp(14px,2.2vw,30px);width:100%;max-width:none;margin:0 auto;box-sizing:border-box}
 .sc-lead{margin:0 0 16px;color:var(--muted);font-size:13px}
 .sc-lead b{color:var(--text);font-weight:600}
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);margin:0 0 16px;overflow:hidden}
@@ -679,9 +679,9 @@ body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:
 .sc-desc{margin:4px 0 0;font-size:12.5px;color:var(--muted);line-height:1.6;max-width:640px;min-height:2.6em}
 .sc-desc code{background:var(--accent-soft);color:var(--accent);padding:1px 5px;border-radius:5px;font-size:12px}
 .sc-hint{color:var(--muted);font-size:12px;margin:4px 0 0}
-.sc-own{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;align-items:start}
+.sc-own{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:14px;align-items:start}
 .sc-own select{width:100%}
-.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin:0 0 16px}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:10px;margin:0 0 16px}
 .optcard{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);cursor:pointer;min-width:0}
 .optcard input{margin-top:3px;accent-color:var(--accent);flex:none}
 .optcard b{display:block;font-size:13.5px;font-weight:600;color:var(--text)}
@@ -705,6 +705,10 @@ body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:
 .sc-st-stopped{background:rgba(129,134,150,.14);color:var(--muted)}
 .sc-empty{color:var(--muted);font-size:13px;padding:2px 0;margin:0}
 .sc-dimtxt{color:var(--muted);font-size:12px}
+.sc-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:0 28px;align-items:start}
+.sc-grid>*{min-width:0}
+.sc-grid>.opts,.sc-grid>.sc-actions,.sc-grid>.sc-own{grid-column:1/-1}
+.sc-tbl{overflow-x:auto;max-width:100%}
 @media (max-width:640px){.sc-wrap{padding:14px}.opts{grid-template-columns:1fr}.sc-own{grid-template-columns:1fr}.sc-table{display:block;overflow-x:auto}}
 </style></head>
 <body><div class="sc-wrap">
@@ -717,7 +721,7 @@ body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:
 </div></section>
 
 <section class="panel"><div class="panel-header"><h2>开关与节奏</h2></div><div class="panel-body">
-
+<div class="sc-grid">
 <div class="sc-block">
   <label class="sc-lbl" for="name">分页名</label>
   <input type="text" id="name" class="sc-text" spellcheck="false">
@@ -760,7 +764,7 @@ body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:
   <div class="sc-ticks" id="perm_ticks"><span>关</span><span>询问</span><span>全权</span></div>
   <p class="sc-desc" id="perm_desc"></p>
 </div>
-
+</div>
 </div></section>
 
 <section class="panel"><div class="panel-header"><h2>落在哪条会话</h2></div><div class="panel-body">
@@ -796,7 +800,7 @@ body{font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:
 <div class="sc-actions"><button class="btn primary" id="save">保存</button><button class="btn" id="fire">现在唤一次（本页）</button><button class="btn" id="resetcnt">次数清零</button><span id="msg"></span></div>
 
 <section class="panel"><div class="panel-header"><h2>唤醒留痕</h2><span class="sc-dimtxt">最近 12 条</span></div><div class="panel-body">
-<table class="sc-table"><thead><tr><th>时间</th><th>分页</th><th>来处</th><th>成没成</th><th>说明</th></tr></thead><tbody>${histRows || '<tr><td colspan="5" class="sc-empty">还没醒过。到点、被叫、或点「现在唤一次」，都会记一条在这儿。</td></tr>'}</tbody></table>
+<div class="sc-tbl"><table class="sc-table"><thead><tr><th>时间</th><th>分页</th><th>来处</th><th>成没成</th><th>说明</th></tr></thead><tbody>${histRows || '<tr><td colspan="5" class="sc-empty">还没醒过。到点、被叫、或点「现在唤一次」，都会记一条在这儿。</td></tr>'}</tbody></table></div>
 </div></section>
 </div>
 <script>
