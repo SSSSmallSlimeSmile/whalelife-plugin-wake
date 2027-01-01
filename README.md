@@ -1,4 +1,4 @@
-# 自我唤醒 · selfcare/wake
+# <img src="./kan.png" width="64" height="64" align="middle" alt="勘"> 自我唤醒 · selfcare/wake
 
 「自诊」（`selfcare`）的子插件：**到点自己开一轮**。间隔、唤醒内容、落哪条会话都能单独设；默认自己建一条专用会话，不碰主会话。
 
